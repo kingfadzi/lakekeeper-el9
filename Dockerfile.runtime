@@ -1,0 +1,87 @@
+# Slim on-prem runtime image for Lakekeeper (Iceberg REST catalog).
+#
+# Pulls the upstream Lakekeeper binary (repackaged on the lab side) from
+# a GitHub release and bakes it onto a swappable EL9 base. The binary
+# is a single statically-discoverable Rust ELF -- no JVM, no plugins,
+# no compile step.
+#
+# Build:
+#   docker compose build lakekeeper
+#
+# Required build args (fed from .env via docker compose):
+#   RUNTIME_BASE_IMAGE  EL9 base. `almalinux:9` (lab) or `ubi9/ubi` (on-prem).
+#   LAKEKEEPER_VERSION  Lakekeeper release tag without the `v` (e.g. `0.11.6`).
+#   RELEASE_BASE_URL    e.g. https://github.com/kingfadzi/lakekeeper-el9/releases/download
+#
+# Config is NOT baked in -- Lakekeeper reads everything from env vars
+# (LAKEKEEPER_PG_*, LAKEKEEPER_BIND_IP, etc.). The deploying compose passes
+# them. See README for the canonical set.
+
+ARG RUNTIME_BASE_IMAGE
+FROM ${RUNTIME_BASE_IMAGE}
+
+ARG LAKEKEEPER_VERSION
+ARG RELEASE_BASE_URL=https://github.com/kingfadzi/lakekeeper-el9/releases/download
+ARG RUNTIME_TARBALL_SHA256=
+ARG HTTP_PROXY=
+ARG HTTPS_PROXY=
+ARG NO_PROXY=
+ARG CORP_CA_BUNDLE=Dockerfile.runtime
+
+ENV HTTP_PROXY=$HTTP_PROXY \
+    HTTPS_PROXY=$HTTPS_PROXY \
+    NO_PROXY=$NO_PROXY \
+    http_proxy=$HTTP_PROXY \
+    https_proxy=$HTTPS_PROXY \
+    no_proxy=$NO_PROXY \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    PATH="/opt/lakekeeper:${PATH}"
+
+# Minimal runtime: ca-certificates for outbound TLS (REST catalog API),
+# curl for the binary fetch in the next layer.
+# glibc 2.34 ships in EL9 base -- the lakekeeper binary needs it.
+RUN dnf -y install --allowerasing --setopt=install_weak_deps=False \
+      ca-certificates curl tar gzip \
+ && dnf clean all
+
+# Optional corporate CA bundle (defaults to copying this Dockerfile -- no-op).
+COPY ${CORP_CA_BUNDLE} /tmp/corp-ca.pem
+RUN if grep -q 'BEGIN CERTIFICATE' /tmp/corp-ca.pem 2>/dev/null; then \
+      cp /tmp/corp-ca.pem /etc/pki/ca-trust/source/anchors/corp-ca.pem && \
+      update-ca-trust; \
+    fi
+
+# Pull the repackaged lakekeeper binary from our GH release.
+WORKDIR /opt
+RUN set -eux; \
+    : "${LAKEKEEPER_VERSION:?LAKEKEEPER_VERSION build-arg required}"; \
+    TAG="lakekeeper-v${LAKEKEEPER_VERSION}-el9"; \
+    TAR="lakekeeper-${LAKEKEEPER_VERSION}-el9.tar.gz"; \
+    BASE="${RELEASE_BASE_URL}/${TAG}"; \
+    echo "Expected sha256: ${RUNTIME_TARBALL_SHA256:-<unset, will fall back to release SHA256SUMS>}"; \
+    curl -fsSL "${BASE}/${TAR}" -o /tmp/${TAR}; \
+    if [ -n "${RUNTIME_TARBALL_SHA256}" ]; then \
+      echo "${RUNTIME_TARBALL_SHA256}  /tmp/${TAR}" | sha256sum -c -; \
+    else \
+      curl -fsSL "${BASE}/SHA256SUMS" -o /tmp/SHA256SUMS; \
+      ( cd /tmp && grep " ${TAR}\$" SHA256SUMS | sha256sum -c - ); \
+      rm -f /tmp/SHA256SUMS; \
+    fi; \
+    mkdir -p /opt/lakekeeper; \
+    tar -xzf /tmp/${TAR} -C /opt/lakekeeper; \
+    chmod +x /opt/lakekeeper/lakekeeper; \
+    rm -f /tmp/${TAR}; \
+    /opt/lakekeeper/lakekeeper --version
+
+# Non-root user.
+RUN groupadd -r -g 1000 lakekeeper \
+ && useradd -r -u 1000 -g lakekeeper -d /var/lib/lakekeeper -s /sbin/nologin lakekeeper \
+ && mkdir -p /var/lib/lakekeeper /var/log/lakekeeper \
+ && chown -R lakekeeper:lakekeeper /opt/lakekeeper /var/lib/lakekeeper /var/log/lakekeeper
+
+USER lakekeeper
+EXPOSE 8181
+WORKDIR /var/lib/lakekeeper
+ENTRYPOINT ["/opt/lakekeeper/lakekeeper"]
+CMD ["serve"]

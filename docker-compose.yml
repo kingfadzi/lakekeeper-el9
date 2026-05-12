@@ -1,0 +1,65 @@
+# Standalone lakekeeper + postgres for smoke testing the el9 runtime image.
+# Real deployments (data-platform-bootstrap) bring their own compose and
+# point Lakekeeper at the in-stack Postgres there.
+
+services:
+  lakekeeper-pg:
+    image: postgres:16
+    container_name: lakekeeper-pg
+    environment:
+      POSTGRES_USER: lakekeeper
+      POSTGRES_PASSWORD: lakekeeper
+      POSTGRES_DB: lakekeeper
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lakekeeper -d lakekeeper"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  lakekeeper:
+    build:
+      context: .
+      dockerfile: Dockerfile.runtime
+      args:
+        RUNTIME_BASE_IMAGE: ${RUNTIME_BASE_IMAGE:-almalinux:9}
+        LAKEKEEPER_VERSION: ${LAKEKEEPER_VERSION:-0.11.6}
+        RELEASE_BASE_URL: ${RELEASE_BASE_URL:-https://github.com/kingfadzi/lakekeeper-el9/releases/download}
+    image: local/lakekeeper:${LAKEKEEPER_VERSION:-0.11.6}-el9
+    container_name: lakekeeper
+    depends_on:
+      lakekeeper-pg:
+        condition: service_healthy
+    environment:
+      LAKEKEEPER__PG_HOST_R: lakekeeper-pg
+      LAKEKEEPER__PG_HOST_W: lakekeeper-pg
+      LAKEKEEPER__PG_PORT: "5432"
+      LAKEKEEPER__PG_USER: lakekeeper
+      LAKEKEEPER__PG_PASSWORD: lakekeeper
+      LAKEKEEPER__PG_DATABASE: lakekeeper
+      LAKEKEEPER__BIND_IP: 0.0.0.0
+      RUST_LOG: info
+    ports:
+      - "8181:8181"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8181/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  # One-shot migration runner. Run first time: `docker compose run --rm lakekeeper-migrate`.
+  lakekeeper-migrate:
+    image: local/lakekeeper:${LAKEKEEPER_VERSION:-0.11.6}-el9
+    depends_on:
+      lakekeeper-pg:
+        condition: service_healthy
+    environment:
+      LAKEKEEPER__PG_HOST_R: lakekeeper-pg
+      LAKEKEEPER__PG_HOST_W: lakekeeper-pg
+      LAKEKEEPER__PG_PORT: "5432"
+      LAKEKEEPER__PG_USER: lakekeeper
+      LAKEKEEPER__PG_PASSWORD: lakekeeper
+      LAKEKEEPER__PG_DATABASE: lakekeeper
+      RUST_LOG: info
+    profiles: ["migrate"]
+    command: ["migrate"]
